@@ -2,182 +2,264 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 )
 
+// UDP packets. Builds older than v1.0.0 only know announcePrefix and ignore
+// the others.
 const (
-	// DiscoveryPort is the UDP port used for peer discovery.
-	DiscoveryPort = 9999
-	// BroadcastInterval is how often presence is advertised.
-	BroadcastInterval = 5 * time.Second
-	// DiscoveryPrefix is the protocol prefix for discovery packets.
-	DiscoveryPrefix = "DISCOVER:"
+	announcePrefix = "DISCOVER:"   // DISCOVER:<username>:<tcp port>
+	leavePrefix    = "GOCHAT-BYE:" // GOCHAT-BYE:<username>:<tcp port>
+	queryPacket    = "GOCHAT-WHO"  // ask everyone to announce themselves now
+
+	discoveryPort     = 9999
+	broadcastInterval = 5 * time.Second
+	peerTTL           = 30 * time.Second
+	scanTime          = 2 * time.Second
+	findTimeout       = 6 * time.Second // covers one broadcastInterval of an older build
 )
 
-// getBroadcastAddrs returns all broadcast addresses for this machine's
-// network interfaces, plus the global broadcast 255.255.255.255.
-func getBroadcastAddrs() []string {
-	addrs := []string{"255.255.255.255", "127.0.0.1"}
-
-	ifaces, err := net.Interfaces()
-	if err != nil {
-		return addrs
-	}
-
-	for _, iface := range ifaces {
-		// Skip down or non-broadcast interfaces
-		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 {
-			continue
-		}
-
-		ifAddrs, err := iface.Addrs()
-		if err != nil {
-			continue
-		}
-
-		for _, a := range ifAddrs {
-			ipnet, ok := a.(*net.IPNet)
-			if !ok {
-				continue
-			}
-			ip4 := ipnet.IP.To4()
-			if ip4 == nil {
-				continue
-			}
-
-			// Calculate directed broadcast: IP | ~Mask
-			mask := ipnet.Mask
-			if len(mask) == 16 {
-				mask = mask[12:]
-			}
-			if len(mask) != 4 {
-				continue
-			}
-
-			broadcast := make(net.IP, 4)
-			for i := 0; i < 4; i++ {
-				broadcast[i] = ip4[i] | ^mask[i]
-			}
-			bcast := broadcast.String()
-			if bcast != "255.255.255.255" {
-				addrs = append(addrs, bcast)
-			}
-		}
-	}
-
-	return addrs
+// Discovery announces this user on the LAN and tracks other peers.
+type Discovery struct {
+	name, port string
+	peers      *PeerTable
+	ui         *UI
+	recv, send net.PacketConn
+	warnClash  sync.Once
 }
 
-// BroadcastPresence sends a UDP broadcast every BroadcastInterval advertising
-// this peer's username and TCP port. Sends to all broadcast addresses for
-// maximum reach.
-func BroadcastPresence(username, tcpPort string) {
-	bcastAddrs := getBroadcastAddrs()
-	msg := []byte(fmt.Sprintf("%s%s:%s", DiscoveryPrefix, username, tcpPort))
-
-	// Resolve all broadcast targets
-	targets := make([]*net.UDPAddr, 0, len(bcastAddrs))
-	for _, addr := range bcastAddrs {
-		ua, err := net.ResolveUDPAddr("udp4", fmt.Sprintf("%s:%d", addr, DiscoveryPort))
-		if err == nil {
-			targets = append(targets, ua)
-		}
-	}
-
-	if len(targets) == 0 {
-		log.Fatalf("no broadcast addresses found")
-	}
-
-	fmt.Printf("[discovery] broadcasting to %d address(es)\n", len(targets))
-
-	// Use reuseListenConfig so we get SO_BROADCAST permission
+// startDiscovery begins announcing and listening until ctx is cancelled.
+func startDiscovery(ctx context.Context, name, port string, ui *UI) (*Discovery, error) {
 	lc := reuseListenConfig()
-	conn, err := lc.ListenPacket(context.Background(), "udp4", ":0")
+	recv, err := lc.ListenPacket(ctx, "udp4", fmt.Sprintf(":%d", discoveryPort))
 	if err != nil {
-		log.Fatalf("broadcast socket: %v", err)
+		return nil, fmt.Errorf("cannot listen on UDP port %d: %w", discoveryPort, err)
 	}
-	defer conn.Close()
+	send, err := lc.ListenPacket(ctx, "udp4", ":0")
+	if err != nil {
+		recv.Close()
+		return nil, fmt.Errorf("cannot open the broadcast socket: %w", err)
+	}
+	d := &Discovery{name: name, port: port, peers: NewPeerTable(), ui: ui, recv: recv, send: send}
+	go readPackets(recv, d.handle)
+	go readPackets(send, d.handle) // answers to our query arrive here
+	go d.run(ctx)
+	return d, nil
+}
 
-	sendAll := func() {
-		for _, t := range targets {
-			_, err := conn.WriteTo(msg, t)
-			if err != nil {
-				// Don't fatal, just log. Some interfaces might fail while others work.
-				log.Printf("[discovery] broadcast to %s failed: %v", t.String(), err)
-			}
+func (d *Discovery) run(ctx context.Context) {
+	announce := []byte(announcePrefix + d.name + ":" + d.port)
+	broadcast(d.send, []byte(queryPacket))
+	for i := 0; ; i++ {
+		broadcast(d.send, announce)
+		for _, p := range d.peers.Cleanup(peerTTL) {
+			d.ui.Info("%s timed out", p.Username)
 		}
-	}
-
-	// Initial burst — send 5 times at 500ms intervals for fast discovery
-	for i := 0; i < 5; i++ {
-		sendAll()
-		time.Sleep(500 * time.Millisecond)
-	}
-
-	// Then send at regular interval
-	for {
-		sendAll()
-		time.Sleep(BroadcastInterval)
+		wait := broadcastInterval
+		if i < 3 { // UDP is lossy: repeat quickly at first
+			wait = 500 * time.Millisecond
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
 	}
 }
 
-// ListenDiscovery listens for UDP broadcast discovery packets and updates
-// the peer table. Uses SO_REUSEADDR (via reuseListenConfig) so multiple
-// processes on the same machine can share the port.
-func ListenDiscovery(pt *PeerTable, selfUsername string) {
-	lc := reuseListenConfig()
-	pc, err := lc.ListenPacket(context.Background(), "udp4", fmt.Sprintf(":%d", DiscoveryPort))
-	if err != nil {
-		fmt.Printf("[discovery] FATAL: could not start discovery listener on port %d: %v\n", DiscoveryPort, err)
+// Close tells other peers that we are leaving.
+func (d *Discovery) Close() {
+	broadcast(d.send, []byte(leavePrefix+d.name+":"+d.port))
+	d.send.Close()
+	d.recv.Close()
+}
+
+func (d *Discovery) handle(packet string, from *net.UDPAddr) {
+	if packet == queryPacket {
+		d.recv.WriteTo([]byte(announcePrefix+d.name+":"+d.port), from)
 		return
 	}
-	defer pc.Close()
+	ip := peerIP(from.IP)
+	if name, port, ok := parseAnnouncement(packet, leavePrefix); ok {
+		if d.peers.Remove(name, ip, port) {
+			d.ui.Info("%s left", name)
+		}
+		return
+	}
+	name, port, ok := parseAnnouncement(packet, announcePrefix)
+	if !ok {
+		return
+	}
+	if strings.EqualFold(name, d.name) {
+		if port != d.port || ip != "127.0.0.1" {
+			d.warnClash.Do(func() {
+				d.ui.Warn("someone else is using the name %q at %s:%s; pick another one with -u", name, ip, port)
+			})
+		}
+		return
+	}
+	if d.peers.Set(name, ip, port) {
+		d.ui.Info("%s is online (%s:%s)", name, ip, port)
+	}
+}
 
+// scan asks the network who is online, without announcing us. It returns when
+// limit has passed or, if done is not nil, as soon as done reports true.
+func scan(limit time.Duration, done func(*PeerTable) bool) (*PeerTable, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), limit)
+	defer cancel()
+	peers := NewPeerTable()
+	found := make(chan struct{}, 1)
+	handle := func(packet string, from *net.UDPAddr) {
+		if name, port, ok := parseAnnouncement(packet, announcePrefix); ok {
+			peers.Set(name, peerIP(from.IP), port)
+			select {
+			case found <- struct{}{}:
+			default:
+			}
+		}
+	}
+
+	lc := reuseListenConfig()
+	query, err := lc.ListenPacket(ctx, "udp4", ":0")
+	if err != nil {
+		return nil, fmt.Errorf("cannot open the discovery socket: %w", err)
+	}
+	defer query.Close()
+	go readPackets(query, handle)
+	// Older builds do not answer queries; catch their periodic broadcasts.
+	if passive, err := lc.ListenPacket(ctx, "udp4", fmt.Sprintf(":%d", discoveryPort)); err == nil {
+		defer passive.Close()
+		go readPackets(passive, handle)
+	}
+
+	broadcast(query, []byte(queryPacket))
+	repeat := time.NewTicker(500 * time.Millisecond)
+	defer repeat.Stop()
+	for {
+		select {
+		case <-found:
+			if done != nil && done(peers) {
+				return peers, nil
+			}
+		case <-repeat.C:
+			broadcast(query, []byte(queryPacket))
+		case <-ctx.Done():
+			return peers, nil
+		}
+	}
+}
+
+// findPeer looks for one user on the network.
+func findPeer(name string) (Peer, error) {
+	peers, err := scan(findTimeout, func(pt *PeerTable) bool {
+		_, ok := pt.Get(name)
+		return ok
+	})
+	if err != nil {
+		return Peer{}, err
+	}
+	p, ok := peers.Get(name)
+	if !ok {
+		return Peer{}, fmt.Errorf("user %q was not found on the network (use -ip <address> to connect directly)", name)
+	}
+	return p, nil
+}
+
+// parseAnnouncement parses "<prefix><username>:<port>".
+func parseAnnouncement(packet, prefix string) (name, port string, ok bool) {
+	payload, ok := strings.CutPrefix(packet, prefix)
+	if !ok {
+		return "", "", false
+	}
+	i := strings.LastIndex(payload, ":")
+	if i < 0 {
+		return "", "", false
+	}
+	name, port = clean(payload[:i]), payload[i+1:]
+	return name, port, name != "" && validPort(port)
+}
+
+func readPackets(pc net.PacketConn, handle func(string, *net.UDPAddr)) {
 	buf := make([]byte, 1024)
 	for {
 		n, addr, err := pc.ReadFrom(buf)
+		if errors.Is(err, net.ErrClosed) {
+			return
+		}
 		if err != nil {
-			log.Printf("discovery read error: %v", err)
+			// Windows reports an earlier reply that nobody received here.
+			time.Sleep(10 * time.Millisecond)
 			continue
 		}
-
-		raw := string(buf[:n])
-		if !strings.HasPrefix(raw, DiscoveryPrefix) {
-			continue
+		if from, ok := addr.(*net.UDPAddr); ok {
+			handle(string(buf[:n]), from)
 		}
-
-		// Parse "DISCOVER:<username>:<port>"
-		payload := strings.TrimPrefix(raw, DiscoveryPrefix)
-		parts := strings.SplitN(payload, ":", 2)
-		if len(parts) != 2 {
-			continue
-		}
-
-		peerUser := parts[0]
-		peerPort := parts[1]
-
-		// Ignore our own broadcasts
-		if peerUser == selfUsername {
-			continue
-		}
-
-		// Extract IP from sender address
-		udpAddr, ok := addr.(*net.UDPAddr)
-		if !ok {
-			continue
-		}
-		peerIP := udpAddr.IP.String()
-
-		// Only log the first time we see this peer
-		existing := pt.Get(peerUser)
-		if existing == nil {
-			fmt.Printf("[discovery] found peer: %s @ %s:%s\n", peerUser, peerIP, peerPort)
-		}
-
-		pt.Set(peerUser, peerIP, peerPort)
 	}
+}
+
+// broadcast sends a packet on every network. Errors are ignored because some
+// adapters (VPNs, disconnected ones) routinely reject broadcasts. Targets are
+// computed each time so that joining another network just works.
+func broadcast(pc net.PacketConn, packet []byte) {
+	for _, ip := range broadcastIPs() {
+		pc.WriteTo(packet, &net.UDPAddr{IP: ip, Port: discoveryPort})
+	}
+}
+
+// broadcastIPs returns the global broadcast address, loopback, and the
+// directed broadcast address of each active IPv4 network.
+func broadcastIPs() []net.IP {
+	ips := []net.IP{net.IPv4bcast, net.IPv4(127, 0, 0, 1)}
+	ifaces, _ := net.Interfaces()
+	for _, iface := range ifaces {
+		if iface.Flags&net.FlagUp == 0 || iface.Flags&net.FlagBroadcast == 0 {
+			continue
+		}
+		addrs, _ := iface.Addrs()
+		for _, a := range addrs {
+			if ipnet, ok := a.(*net.IPNet); ok {
+				if ip := directedBroadcast(ipnet); ip != nil {
+					ips = append(ips, ip)
+				}
+			}
+		}
+	}
+	return ips
+}
+
+// directedBroadcast returns IP | ^mask, or nil if n is not an IPv4 network.
+func directedBroadcast(n *net.IPNet) net.IP {
+	ip, mask := n.IP.To4(), n.Mask
+	if len(mask) == net.IPv6len {
+		mask = mask[12:]
+	}
+	if ip == nil || len(mask) != net.IPv4len {
+		return nil
+	}
+	out := make(net.IP, net.IPv4len)
+	for i := range out {
+		out[i] = ip[i] | ^mask[i]
+	}
+	return out
+}
+
+// peerIP returns the address to reach a peer at. A peer on this machine is
+// heard from every local adapter in turn, so it is pinned to loopback.
+func peerIP(ip net.IP) string {
+	if ip.IsLoopback() {
+		return "127.0.0.1"
+	}
+	addrs, _ := net.InterfaceAddrs()
+	for _, a := range addrs {
+		if ipnet, ok := a.(*net.IPNet); ok && ipnet.IP.Equal(ip) {
+			return "127.0.0.1"
+		}
+	}
+	return ip.String()
 }

@@ -1,12 +1,15 @@
 package main
 
 import (
-	"fmt"
+	"cmp"
+	"net"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 )
 
-// Peer represents a discovered peer on the LAN.
+// Peer is a user discovered on the LAN.
 type Peer struct {
 	Username string
 	IP       string
@@ -14,75 +17,74 @@ type Peer struct {
 	LastSeen time.Time
 }
 
-// PeerTable is a thread-safe in-memory registry of discovered peers.
+// Addr returns the peer's TCP address.
+func (p Peer) Addr() string { return net.JoinHostPort(p.IP, p.Port) }
+
+// PeerTable is a thread-safe registry of peers, keyed by case-insensitive name.
 type PeerTable struct {
 	mu    sync.RWMutex
-	peers map[string]*Peer
+	peers map[string]Peer
 }
 
 // NewPeerTable creates an empty peer table.
 func NewPeerTable() *PeerTable {
-	return &PeerTable{
-		peers: make(map[string]*Peer),
-	}
+	return &PeerTable{peers: make(map[string]Peer)}
 }
 
-// Set adds or updates a peer entry.
-func (pt *PeerTable) Set(username, ip, port string) {
+// Set adds or refreshes a peer and reports whether it is new.
+func (pt *PeerTable) Set(username, ip, port string) (isNew bool) {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	pt.peers[username] = &Peer{
-		Username: username,
-		IP:       ip,
-		Port:     port,
-		LastSeen: time.Now(),
-	}
+	key := strings.ToLower(username)
+	_, known := pt.peers[key]
+	pt.peers[key] = Peer{Username: username, IP: ip, Port: port, LastSeen: time.Now()}
+	return !known
 }
 
-// Get retrieves a peer by username. Returns nil if not found.
-func (pt *PeerTable) Get(username string) *Peer {
+// Get looks up a peer by username.
+func (pt *PeerTable) Get(username string) (Peer, bool) {
 	pt.mu.RLock()
 	defer pt.mu.RUnlock()
-	p, ok := pt.peers[username]
-	if !ok {
-		return nil
-	}
-	return p
+	p, ok := pt.peers[strings.ToLower(username)]
+	return p, ok
 }
 
-// All returns a snapshot of all peers.
-func (pt *PeerTable) All() []*Peer {
+// Remove drops a peer if it is registered with the given address.
+func (pt *PeerTable) Remove(username, ip, port string) bool {
+	pt.mu.Lock()
+	defer pt.mu.Unlock()
+	key := strings.ToLower(username)
+	if p, ok := pt.peers[key]; !ok || p.IP != ip || p.Port != port {
+		return false
+	}
+	delete(pt.peers, key)
+	return true
+}
+
+// All returns a snapshot of all peers, sorted by name.
+func (pt *PeerTable) All() []Peer {
 	pt.mu.RLock()
 	defer pt.mu.RUnlock()
-	result := make([]*Peer, 0, len(pt.peers))
+	result := make([]Peer, 0, len(pt.peers))
 	for _, p := range pt.peers {
 		result = append(result, p)
 	}
+	slices.SortFunc(result, func(a, b Peer) int {
+		return cmp.Compare(strings.ToLower(a.Username), strings.ToLower(b.Username))
+	})
 	return result
 }
 
-// Cleanup removes peers not seen for the given duration.
-func (pt *PeerTable) Cleanup(maxAge time.Duration) {
+// Cleanup removes and returns peers not seen for maxAge.
+func (pt *PeerTable) Cleanup(maxAge time.Duration) []Peer {
 	pt.mu.Lock()
 	defer pt.mu.Unlock()
-	now := time.Now()
-	for k, p := range pt.peers {
-		if now.Sub(p.LastSeen) > maxAge {
-			delete(pt.peers, k)
+	var removed []Peer
+	for key, p := range pt.peers {
+		if time.Since(p.LastSeen) > maxAge {
+			delete(pt.peers, key)
+			removed = append(removed, p)
 		}
 	}
-}
-
-// PrintAll prints the peer table to stdout.
-func (pt *PeerTable) PrintAll() {
-	peers := pt.All()
-	if len(peers) == 0 {
-		fmt.Println("No online users found.")
-		return
-	}
-	fmt.Println("Online users")
-	fmt.Println("------------")
-	for _, p := range peers {
-		fmt.Printf("%-15s %s:%s\n", p.Username, p.IP, p.Port)
-	}
+	return removed
 }

@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: false
+      - run: go vet ./...
+      - run: go test -race ./...
+      - name: Smoke test (discovery, message, file)
+        run: |
+          go build -o gochat.exe .
+          ./gochat.exe -listen -u alice > alice.log 2>&1 &
+          pid=$!
+          trap 'kill $pid; cat alice.log' EXIT
+          sleep 2
+          ./gochat.exe -users | tee users.log
+          grep -q '^alice ' users.log
+          ./gochat.exe -u bob -to alice -m 'a|b' -t README.md | tee send.log
+          grep -q 'checksum verified' send.log
+          grep -q 'bob: a|b' alice.log
+          cmp README.md downloads/README.md

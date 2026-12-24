@@ -1,7 +1,17 @@
+# Build output
+/gochat
+/gochat.exe
+/go-chat-cli
+/go-chat-cli.exe
+*.exe
+*.exe~
+/dist/
+
+# Received files
+/downloads/
+
+# Local scratch files
 adrielfile.txt
 ascii_art_test.html
-gci.exe
-go.sum
-gochat.exe~
 hi.txt
 testascii.go
